@@ -27,6 +27,10 @@
 #   oh-cred wifi-list                             stored networks (no secrets)
 #   oh-cred wifi-run <net> -- <cmd...>            run cmd with WIFI_SSID/WIFI_PSK
 #
+# Adding, renaming or deleting a credential is a vault-admin operation
+# (oh-cred itself is read-only and cannot write): see "Adding, renaming
+# and deleting credentials" in docs/USAGE.md.
+#
 # Auth: uses $BAO_TOKEN when set (a human login), otherwise the per-hub
 # read-only AppRole in $APPROLE_DIR/llm-<hub>-ro.env. Seal and wifi material sit
 # outside the oh/hubs/ tree and use their own roles (seal-operator, wifi-reader),

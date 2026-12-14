@@ -95,6 +95,154 @@ oh-cred verify-all || echo "credential problem — investigate"
 Run it on a schedule. A credential that stops working is otherwise invisible
 until something needs it, which is reliably the worst moment.
 
+## Adding, renaming and deleting credentials
+
+`oh-cred` itself is read-only — deliberately. Adding, renaming and deleting
+credentials are vault-admin operations done with the `bao` CLI under a human
+admin token, never through `oh-cred`:
+
+```bash
+export BAO_ADDR=https://127.0.0.1:8200
+export BAO_CACERT=/opt/openbao/tls/tls.crt
+bao login -method=userpass username=admin
+```
+
+Paths follow the schema in [ARCHITECTURE](ARCHITECTURE.md): exchange
+credentials live at `oh/hubs/<hub>/users/<org>/<user>`, hub endpoints at
+`oh/hubs/<hub>/meta`, seal material at `oh/seal/<hub>` and wifi PSKs at
+`oh/wifi/<slug>`. For bulk moves between vaults use
+[scripts/transfer.sh](../scripts/transfer.sh); for seal and wifi entries use
+[scripts/import-seal.sh](../scripts/import-seal.sh) and
+[scripts/import-wifi.sh](../scripts/import-wifi.sh) (see
+[Seal material](#seal-material) and [Wifi PSKs](#wifi-psks) below).
+
+### Add a credential
+
+Worked example — a new user in org `ieam-cloud` on hub `hub-a` (substitute
+your hub/org/user). If the hub is new, write its metadata first (same fields
+as `scripts/import-allcreds.sh` writes):
+
+```bash
+bao kv put oh/hubs/hub-a/meta \
+  exchange_url="https://hub-a.example.com/edge-exchange/v1" \
+  css_url="https://hub-a.example.com/css/" \
+  agbot_url="https://hub-a.example.com/agbot/" \
+  fdo_url="https://hub-a.example.com/fdo/api"
+```
+
+Prompt for the password (never a command-line argument — history and `ps`
+are exactly what the tool exists to keep secrets out of) and pipe the JSON
+in on stdin, the same pattern `scripts/import-wifi.sh` uses:
+
+```bash
+ORG=ieam-cloud; USER=admin   # the Exchange account, e.g. admin
+read -r -s -p "Password for $ORG/$USER: " PW; echo
+printf '{"username":%s,"password":%s}' \
+  "$(printf '%s' "$USER" | jq -Rs .)" \
+  "$(printf '%s' "$PW"    | jq -Rs .)" \
+  | bao kv put "oh/hubs/hub-a/users/$ORG/$USER" -
+unset PW
+```
+
+Then set the KV v2 custom metadata. `oh-cred list`/`verify` read `role`
+from it (without it you get `role=-`), and `hub`/`org`/`exchange_url` are
+what make the credential self-verifying — this mirrors `write_cred` in
+`scripts/import-allcreds.sh`:
+
+```bash
+bao kv metadata put \
+  -custom-metadata="hub=hub-a" \
+  -custom-metadata="org=$ORG" \
+  -custom-metadata="role=org-admin" \
+  -custom-metadata="exchange_url=https://hub-a.example.com/edge-exchange/v1" \
+  -custom-metadata="imported_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  "oh/hubs/hub-a/users/$ORG/$USER"
+```
+
+`role` is one of `superuser` (`root/root`), `hub-admin`, `org-admin`,
+`org-user`, `node` (a device token — `verify` then probes the node endpoint
+instead of the user endpoint).
+
+Finish by proving it works, in this order:
+
+```bash
+oh-cred list                                        # hub/org/user + role show up
+oh-cred verify hub-a ieam-cloud admin               # OK (HTTP 200)
+oh-cred run hub-a ieam-cloud admin -- hzn exchange node list -o ieam-cloud
+```
+
+### Rename a hub or an organisation
+
+A rename moves vault paths (and their custom metadata); it does not change
+anything in the Exchange — the org name, username and password upstream are
+untouched, and the credential keeps working. Copy first, verify, and only
+then delete the old path (see [Deleting](#delete-a-credential-org-or-hub)).
+
+Copy a credential through a pipe so the value is never printed — the pattern
+`scripts/transfer.sh` uses. Renaming an org (example: `unh` → `unh-iol` as an
+*org* name under hub `hub-a`) means moving every user under it:
+
+```bash
+HUB=hub-a; OLD_ORG=unh; NEW_ORG=unh-iol
+for USER in $(bao kv list -format=json "oh/hubs/$HUB/users/$OLD_ORG" | jq -r '.[]' | tr -d /); do
+  bao kv get -format=json "oh/hubs/$HUB/users/$OLD_ORG/$USER" | jq -c '.data.data' \
+    | bao kv put "oh/hubs/$HUB/users/$NEW_ORG/$USER" -
+  # re-put the full custom metadata with the corrected org= value
+  bao kv metadata put \
+    -custom-metadata="hub=$HUB" -custom-metadata="org=$NEW_ORG" \
+    -custom-metadata="role=org-admin" \
+    -custom-metadata="exchange_url=<same exchange_url as before>" \
+    -custom-metadata="imported_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "oh/hubs/$HUB/users/$NEW_ORG/$USER"
+done
+oh-cred verify <hub> unh-iol <user>   # verify every copied credential
+```
+
+Renaming a *hub* (the usual case — `unh` and `unh-iol` are hub names in this
+fleet's vault) is the same move at the `oh/hubs/<hub>/` prefix: copy `meta`
+and every `users/<org>/<user>`, rewriting `hub=` (and the `exchange_url=` if
+the hub moved) in each credential's custom metadata. Two things do **not**
+follow a hub rename automatically:
+
+- The per-hub AppRole: provision the new `llm-<new-hub>-ro` role/policy and
+  `$APPROLE_DIR/llm-<new-hub>-ro.env` file first (see
+  [Granting an AI agent access](#granting-an-ai-agent-access) and
+  `policies/llm-hub-ro.hcl.tmpl`), or consumers using that hub's AppRole
+  will fail until it exists. Verifying with your admin token works meanwhile.
+- Local breaker state on each host is keyed by hub/org/user name; a stale
+  `SUSPECT` flag under the old name is harmless, and `oh-cred reset <new-hub>`
+  clears state under the new name if one appears.
+
+Also rename any hub-named host artefacts you control (AppRole files,
+per-hub policies under `policies/`, references in scripts/docs). The
+`oh/seal/<hub>` entry for the hub's own vault is a separate tree — rename it
+the same copy/verify/delete way if the hub name itself changed.
+
+### Delete a credential, org or hub
+
+Do not delete on the evidence of a `401` alone — that is how a live
+credential gets thrown away (see [RATIONALE](RATIONALE.md)). Confirm with
+`oh-cred verify` against the hub the credential belongs to, and that no
+consumer still needs it, then delete in two stages:
+
+```bash
+# 1. Soft-delete first if there is any doubt: the latest version becomes
+#    unreadable but stays recoverable (bao kv undelete / rollback).
+bao kv delete oh/hubs/<hub>/users/<org>/<user>
+
+# 2. Permanent: destroys every version and the metadata. Irreversible.
+bao kv metadata delete oh/hubs/<hub>/users/<org>/<user>
+```
+
+For a whole org or hub, list first (`bao kv list oh/hubs/<hub>/users/<org>`,
+`bao kv list oh/hubs`), delete each credential as above, delete the hub's
+`meta` last, and retire the per-hub AppRole/policy/`llm-<hub>-ro.env` if the
+hub itself is being retired. Finish on the consuming host:
+
+```bash
+oh-cred reset <hub> <org> <user>   # clear the local breaker flag, if any
+oh-cred list                       # confirm the entry is gone
+```
 ## Granting an AI agent access
 
 This is what the tool is for. Three steps:
